@@ -84,13 +84,17 @@ jobs:
         run: flutter analyze --no-fatal-infos || true
 
       - name: Decode Android release keystore
+        id: signing
         # 与全功能版共用同一个 keystore：TV 版是独立包名，但签名一致，
         # 以后若要改名/合并也不会出现「签名冲突」。
+        # 非发布场景缺 secret 时与全功能版一致降级为 debug 签名（ADR 003 §16.15）。
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           missing=""
           [ -z "$KEYSTORE_B64" ]  && missing="$missing ANDROID_KEYSTORE_BASE64"
@@ -98,8 +102,14 @@ jobs:
           [ -z "$KEY_ALIAS" ]      && missing="$missing ANDROID_KEY_ALIAS"
           [ -z "$KEY_PASSWORD" ]   && missing="$missing ANDROID_KEY_PASSWORD"
           if [ -n "$missing" ]; then
-            echo "::error::缺少签名 secret:$missing"
-            exit 1
+            if [ "$EVENT_NAME" = "release" ] || [ -n "$RELEASE_TAG" ]; then
+              echo "::error::发布构建缺少签名 secret:$missing"
+              exit 1
+            fi
+            echo "::warning::缺少签名 secret:$missing，降级为 debug 签名（仅限真机验证，不可发布）"
+            echo "MISA_ALLOW_DEBUG_SIGNING=true" >> "$GITHUB_ENV"
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           dest="$RUNNER_TEMP/release.jks"
           printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > "$dest"
@@ -114,6 +124,7 @@ jobs:
             echo "ANDROID_KEY_ALIAS=$KEY_ALIAS"
             echo "ANDROID_KEY_PASSWORD=$KEY_PASSWORD"
           } >> "$GITHUB_ENV"
+          echo "mode=release" >> "$GITHUB_OUTPUT"
 
       - name: Trim fonts for TV
         # TV 版只保留 MiSans-Regular：远看分辨不出字重，省约 26 MB。
@@ -194,11 +205,19 @@ jobs:
           [ -n "$APKSIGNER_CMD" ] || { echo "::error::未找到 apksigner"; exit 1; }
           info=$(eval "$APKSIGNER_CMD verify --print-certs '$apk'" 2>&1)
           echo "$info"
-          if echo "$info" | grep -qi "Android Debug"; then
-            echo "::error::APK 是 debug 签名"
-            exit 1
+          if [ "${{ steps.signing.outputs.mode }}" = "debug" ]; then
+            if ! echo "$info" | grep -qi "Android Debug"; then
+              echo "::error::降级模式要求 debug 签名，但 apksigner 未看到 Android Debug 证书"
+              exit 1
+            fi
+            echo "签名校验通过（debug 签名，仅限真机验证，不可发布）"
+          else
+            if echo "$info" | grep -qi "Android Debug"; then
+              echo "::error::APK 是 debug 签名"
+              exit 1
+            fi
+            echo "签名校验通过"
           fi
-          echo "签名校验通过"
 
       - name: Report APK size
         run: |
@@ -267,19 +286,23 @@ jobs:
 
       - name: Rename APK
         run: |
+          suffix=""
+          if [ "${{ steps.signing.outputs.mode }}" = "debug" ]; then
+            suffix="-debugsigned"
+          fi
           cp build/app/outputs/flutter-apk/app-tv-release.apk \
-             build/app/outputs/flutter-apk/MisaTV-1.7.0-TV-arm64.apk
+             "build/app/outputs/flutter-apk/MisaTV-1.7.0-TV-arm64${suffix}.apk"
 
       - name: Upload TV APK
         uses: actions/upload-artifact@v4
         with:
-          name: misatv-android-tv
-          path: build/app/outputs/flutter-apk/MisaTV-1.7.0-TV-arm64.apk
+          name: misatv-android-tv${{ steps.signing.outputs.mode == 'debug' && '-debugsigned' || '' }}
+          path: build/app/outputs/flutter-apk/MisaTV-1.7.0-TV-arm64*.apk
           if-no-files-found: error
           retention-days: 30
 
       - name: 挂到 Release 资产
-        if: github.event_name == 'release' || inputs.release_tag != ''
+        if: (github.event_name == 'release' || inputs.release_tag != '') && steps.signing.outputs.mode != 'debug'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
